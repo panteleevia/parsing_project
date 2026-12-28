@@ -21,6 +21,7 @@ from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 import config
 from collector import fetch_new_listings, fetch_pair_catalog
 from metrics import compute_tiles
+from triggers import compute_triggers, trigger_label
 
 log = logging.getLogger("ui.dash")
 
@@ -201,13 +202,6 @@ def make_tile(label: str, value: str, color, caption=None,
     return html.Div(children, style=style)
 
 
-def _rgba(hex_color: str, alpha: float) -> str:
-    """#26a69a + 0.08 -> 'rgba(38,166,154,0.08)' (plotly принимает только такие форматы)."""
-    h = hex_color.lstrip("#")
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return f"rgba({r},{g},{b},{alpha})"
-
-
 def _fmt_qty(q):
     """Компактное количество в стакане: 1.23M / 456.7K / 0.1234."""
     if q is None:
@@ -300,7 +294,13 @@ def make_orderbook(bids, asks, levels: int = config.BOOK_DISPLAY_LEVELS):
 
 
 def make_figure(pair: str, rows) -> go.Figure:
-    """Один график: линия закрытий по 1m свечам за последние CHART_POINTS (2 часа)."""
+    """Один график: свечной (Japanese candlestick) по 1m свечам за последние
+    CHART_POINTS (2 часа): тело свечи — open/close, тени — high/low.
+
+    Если сработал один из триггеров (triggers.compute_triggers):
+      - область графика обрамляется зелёной рамкой в TRIGGER_BORDER_WIDTH px;
+      - слева сверху пишется, какой именно триггер сработал.
+    """
     if len(rows) > config.CHART_POINTS:
         rows = rows[-config.CHART_POINTS:]
     fig = go.Figure()
@@ -311,7 +311,10 @@ def make_figure(pair: str, rows) -> go.Figure:
         margin=dict(l=8, r=8, t=34, b=8),
         showlegend=False,
         font=dict(color=TEXT, size=11),
-        hovermode="x unified",
+        hovermode="x",
+        # у свечного графика plotly по умолчанию рисует rangeslider под осью X —
+        # скрываем его (лишние ~100 px высоты)
+        xaxis_rangeslider_visible=False,
         # uirevision сохраняет зум/панорамирование пользователя между обновлениями
         uirevision=pair,
         xaxis=dict(gridcolor=GRID, showgrid=True, zeroline=False,
@@ -330,12 +333,14 @@ def make_figure(pair: str, rows) -> go.Figure:
         return fig
 
     times = [datetime.fromtimestamp(r[0] / 1000, tz=timezone.utc) for r in rows]
+    opens = [r[1] for r in rows]
+    highs = [r[2] for r in rows]
+    lows = [r[3] for r in rows]
     closes = [r[4] for r in rows]
 
     # Явный диапазон оси Y по данным: авто-масштаб plotly иногда растягивает
-    # ось до нуля (особенно при fill="tozeroy"), из-за чего реальные колебания
-    # цены выглядят плоской линией.
-    lo, hi = min(closes), max(closes)
+    # ось до нуля, из-за чего реальные колебания цены выглядят плоскими.
+    lo, hi = min(lows), max(highs)
     span = hi - lo
     pad = span * 0.1 if span > 0 else max(abs(hi) * 0.001, 1e-9)
     fig.update_yaxes(range=[lo - pad, hi + pad], autorange=False)
@@ -343,19 +348,15 @@ def make_figure(pair: str, rows) -> go.Figure:
     change_pct = 0.0
     if len(closes) >= 2 and closes[0]:
         change_pct = (closes[-1] - closes[0]) / closes[0] * 100.0
-    color = UP if change_pct > 0 else (DOWN if change_pct < 0 else FLAT)
 
-    fig.add_trace(go.Scatter(
-        x=times, y=closes, mode="lines",
-        line=dict(color=color, width=1.6),
-        fill="tozeroy", fillcolor=_rgba(color, 0.08),
-        hovertemplate="%{x|%H:%M}  %{y:,.6g}<extra></extra>",
-    ))
-    # точка на последнем значении
-    fig.add_trace(go.Scatter(
-        x=[times[-1]], y=[closes[-1]], mode="markers",
-        marker=dict(color=color, size=7),
-        hoverinfo="skip",
+    # Свечи раскрашиваются сами: растущая (close >= open) — зелёная,
+    # падающая — красная; палитра дашборда.
+    fig.add_trace(go.Candlestick(
+        x=times, open=opens, high=highs, low=lows, close=closes,
+        name=pair,
+        increasing_line_color=UP, increasing_fillcolor=UP,
+        decreasing_line_color=DOWN, decreasing_fillcolor=DOWN,
+        line=dict(width=1),
     ))
 
     sign = "+" if change_pct >= 0 else ""
@@ -367,6 +368,23 @@ def make_figure(pair: str, rows) -> go.Figure:
             x=0.98, xanchor="right", y=0.97,
         ),
     )
+
+    # Триггеры: зелёная рамка 3 px + подпись слева сверху
+    fired = compute_triggers(rows)
+    if fired:
+        fig.add_shape(
+            type="rect", xref="paper", yref="paper",
+            x0=0, y0=0, x1=1, y1=1,
+            line=dict(color=config.TRIGGER_BORDER_COLOR,
+                      width=config.TRIGGER_BORDER_WIDTH),
+            layer="above",
+        )
+        fig.add_annotation(
+            text=trigger_label(fired), xref="paper", yref="paper",
+            x=0.01, y=0.99, xanchor="left", yanchor="top",
+            showarrow=False, align="left",
+            font=dict(size=12, color=config.TRIGGER_BORDER_COLOR),
+        )
     return fig
 
 

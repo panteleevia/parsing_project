@@ -1,6 +1,6 @@
-"""UI: сетка графиков цен в реальном времени (matplotlib + Tk).
+"""UI: сетка свечных графиков цен в реальном времени (matplotlib + Tk).
 
-Каждый субплот — 1-минутные закрытия цены по паре, перерисовка раз в
+Каждый субплот — 1-минутные свечи OHLC по паре, перерисовка раз в
 UI_UPDATE_MS мс. Данные берутся из MarketStore (оперативный кэш),
 который наполняет коллектор из WebSocket-потока.
 """
@@ -10,6 +10,7 @@ import logging
 from datetime import datetime, timezone
 
 import config
+from triggers import compute_triggers, trigger_label
 
 log = logging.getLogger("ui")
 
@@ -33,7 +34,6 @@ log.info("matplotlib backend: %s", matplotlib.get_backend())
 
 UP_COLOR = "#26a69a"
 DOWN_COLOR = "#ef5350"
-FLAT_COLOR = "#9598a1"
 
 
 class LiveChartsUI:
@@ -99,16 +99,31 @@ class LiveChartsUI:
                 continue
 
             times = [datetime.fromtimestamp(r[0] / 1000, tz=timezone.utc) for r in rows]
+            opens = [r[1] for r in rows]
+            highs = [r[2] for r in rows]
+            lows = [r[3] for r in rows]
             closes = [r[4] for r in rows]
 
             change_pct = 0.0
             if len(closes) >= 2 and closes[0]:
                 change_pct = (closes[-1] - closes[0]) / closes[0] * 100.0
-            color = UP_COLOR if change_pct > 0 else (DOWN_COLOR if change_pct < 0 else FLAT_COLOR)
 
-            ax.plot(times, closes, color=color, linewidth=1.3)
-            ax.fill_between(times, closes, min(closes), color=color, alpha=0.08)
-            ax.scatter([times[-1]], [closes[-1]], s=18, color=color, zorder=5)
+            # Свечи: цвет у каждой свой (растущая — зелёная, падающая — красная).
+            # Ось X в единицах дней (даты matplotlib), поэтому ширина 1-минутной
+            # свечи = 1/1440 суток.
+            colors = [UP_COLOR if c >= o else DOWN_COLOR for o, c in zip(opens, closes)]
+            candle_width = 0.7 / 1440.0
+            # Доджи (open == close) невидим без минимальной высоты тела
+            span = max(highs) - min(lows)
+            eps = span * 0.002 if span > 0 else 0.0
+            # Тени (high-low)
+            ax.vlines(times, lows, highs, colors=colors, linewidth=0.8)
+            # Тела (open-close); у доджи — тонкая чёрточка
+            bodies = [max(abs(c - o), eps) for o, c in zip(opens, closes)]
+            ax.bar(times, bodies,
+                   bottom=[min(o, c) - eps / 2 for o, c in zip(opens, closes)],
+                   width=candle_width, color=colors, edgecolor=colors,
+                   linewidth=0.5)
 
             sign = "+" if change_pct >= 0 else ""
             ax.set_title(
@@ -116,6 +131,19 @@ class LiveChartsUI:
                 color="#ffffff", fontsize=11, fontweight="bold",
             )
             ax.margins(x=0.01)
+
+            fired = compute_triggers(rows)
+            if fired:
+                for spine in ax.spines.values():
+                    spine.set_edgecolor(config.TRIGGER_BORDER_COLOR)
+                    spine.set_linewidth(config.TRIGGER_BORDER_WIDTH)
+                ax.text(0.01, 0.99, trigger_label(fired), transform=ax.transAxes,
+                        ha="left", va="top", color=config.TRIGGER_BORDER_COLOR,
+                        fontsize=9, fontweight="bold", zorder=10)
+            else:
+                for spine in ax.spines.values():
+                    spine.set_edgecolor("#2a2e39")
+                    spine.set_linewidth(0.8)
 
         self._fig.canvas.draw_idle()
 
